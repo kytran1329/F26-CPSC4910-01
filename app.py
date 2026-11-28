@@ -1629,31 +1629,41 @@ def sponDash():
 
     # Determine which sponsor dashboard to display.
     if role == "Sponsor":
-        sponsor_user_id = session["user_id"]
+        cursor.execute("""
+            SELECT USER_ID, SPONSOR_ID, SPONSORCOMP_ID
+            FROM SPONSOR
+            WHERE USER_ID = %s
+        """, (session["user_id"],))
 
     elif role == "Admin":
         # Admins must select a sponsor first.
-        sponsor_user_id = session.get("view_as_sponsor_id")
+        sponsor_id = session.get("view_as_sponsor_id")
 
-        if sponsor_user_id is None:
+        if sponsor_id is None:
+            cursor.close()
+            conn.close()
             return redirect(url_for("adminDash"))
-
-    else:
-        return "Unauthorized", 403
-
-    if role == "Admin":
-        # Find the sponsor's company and sponsor record.
         cursor.execute("""
             SELECT USER_ID, SPONSOR_ID, SPONSORCOMP_ID
             FROM SPONSOR
             WHERE SPONSOR_ID = %s
-        """, (sponsor_user_id,))
+        """, (sponsor_id,))
 
-        sponsor = cursor.fetchone()
+    else:
+        cursor.close()
+        conn.close()
+        return "Unauthorized", 403
+    sponsor = cursor.fetchone()
 
-        if sponsor is None:
-            session.pop("view_as_sponsor_id", None)
-            return "Sponsor account not found", 404
+    if sponsor is None:
+        session.pop("view_as_sponsor_id", None)
+        cursor.close()
+        conn.close()
+        return "Sponsor account not found", 404
+    
+    sponsor_user_id = sponsor["USER_ID"]
+    sponsor_id = sponsor["SPONSOR_ID"]
+    sponsor_company_id = sponsor["SPONSORCOMP_ID"]
     
     # Driver information + point summary
     cursor.execute("""
