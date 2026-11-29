@@ -8,7 +8,7 @@ from flask import (
     flash,
     current_app)
 import mysql.connector 
-import os
+import os, re
 from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import date
@@ -1503,14 +1503,37 @@ def updateLastName(user_id):
         success="Last name updated successfully!"
     ))
 
+
+def get_password_target_id(cursor, actor_id):
+    """Whose password the change-password page edits: the account being controlled, otherwise your own."""
+    role = session.get("role")
+
+    if role in ("Sponsor", "Admin") and session.get("view_as_driver_id") is not None:
+        cursor.execute(
+            "SELECT USER_ID FROM DRIVER WHERE DRIVER_ID = %s",
+            (session["view_as_driver_id"],)
+        )
+        row = cursor.fetchone()
+        return row["USER_ID"] if row else None
+
+    if role == "Admin" and session.get("view_as_sponsor_id") is not None:
+        cursor.execute(
+            "SELECT USER_ID FROM SPONSOR WHERE SPONSOR_ID = %s",
+            (session["view_as_sponsor_id"],)
+        )
+        row = cursor.fetchone()
+        return row["USER_ID"] if row else None
+
+    return actor_id
+
+
 @app.route("/changePassword", methods=["GET", "POST"])
 def changePassword():
-
     # required login
     if "user_id" not in session:
-            return redirect(url_for("login"))
+        return redirect(url_for("login"))
 
-    user_id = session["user_id"]
+    actor_id = session["user_id"]           # the person actually logged in
 
     error = None
     success = None
@@ -1521,95 +1544,132 @@ def changePassword():
         password=DB_PASSWORD,
         database=DB_NAME
     )
-
     cursor = conn.cursor(dictionary=True)
 
-    #get current user password hash
-    cursor.execute(
-        "SELECT USER_ID, PASSWORD FROM USER WHERE USER_ID = %s",
-        (user_id,)
-    )
+    try:
+        # Whose password is being changed?
+        target_id = get_password_target_id(cursor, actor_id)
+        if target_id is None:
+            return "User not found", 404
 
-    user = cursor.fetchone()
+        # Reuse your existing permission check (own account, or a sponsor's driver, or an admin)
+        if not can_manage_user(cursor, actor_id, target_id):
+            return "Unauthorized", 403
 
-    if user is None:
+        acting_for_other = target_id != actor_id
+
+        cursor.execute(
+            "SELECT USER_ID, USER_FNAME, USER_LNAME, PASSWORD FROM `USER` WHERE USER_ID = %s",
+            (actor_id,)
+        )
+        actor = cursor.fetchone()
+
+        if acting_for_other:
+            cursor.execute(
+                "SELECT USER_ID, USER_FNAME, USER_LNAME, PASSWORD FROM `USER` WHERE USER_ID = %s",
+                (target_id,)
+            )
+            target = cursor.fetchone()
+        else:
+            target = actor
+
+        if actor is None or target is None:
+            return "User not found", 404
+
+        target_name = f"{target['USER_FNAME']} {target['USER_LNAME']}"
+
+        if request.method == "POST":
+            current_password = request.form.get("current_password", "")
+            new_password = request.form.get("new_password", "")
+            confirm_password = request.form.get("confirm_password", "")
+
+            # check that all fields are entered
+            if not current_password or not new_password or not confirm_password:
+                error = "Please fill in all password fields."
+
+            # The password typed in is always the LOGGED-IN person's own password.
+            # (For your own account that's your current password; when changing
+            # someone else's, it confirms it's really you.)
+            elif not (
+                check_password_hash(actor["PASSWORD"], current_password)
+                or actor["PASSWORD"] == current_password
+            ):
+                error = ("Your password is incorrect."
+                         if acting_for_other else "Current password is incorrect")
+
+            # confirm the new password is a match
+            elif new_password != confirm_password:
+                error = "The new passwords do not match."
+
+            # enforce the password rules on the server too
+            elif not re.fullmatch(r"(?=.*[0-9])(?=.*[^a-zA-Z0-9]).{8,}", new_password):
+                error = ("Password must be at least 8 characters long and "
+                         "contain a number and a special character.")
+
+            # make sure the new password differs from the account's existing one
+            elif (check_password_hash(target["PASSWORD"], new_password)
+                  or target["PASSWORD"] == new_password):
+                error = "The new password must be different from the current password."
+
+            else:
+                old_password_hash = target["PASSWORD"]
+                new_password_hash = generate_password_hash(new_password)
+
+                cursor.execute(
+                    "UPDATE `USER` SET PASSWORD = %s WHERE USER_ID = %s",
+                    (new_password_hash, target_id)
+                )
+
+                if acting_for_other:
+                    who = session.get("role", "user").lower()
+                    reason = f"Password changed by {who} (user #{actor_id})"
+                    message = f"Your password was changed by a {who}."
+                else:
+                    reason = "User requested password change"
+                    message = "Your password has been updated."
+
+                # record password change (for the account that was changed)
+                cursor.execute(
+                    """
+                    INSERT INTO PASSWORDCHANGES (
+                        USER_ID,
+                        PASSWORDCHANGE_REASON,
+                        OLD_PASSWORD,
+                        NEW_PASSWORD
+                    )
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (target_id, reason, old_password_hash, new_password_hash)
+                )
+
+                create_notification(
+                    cursor,
+                    target_id,
+                    "PROFILE_UPDATED",
+                    "Profile Updated",
+                    message
+                )
+
+                conn.commit()
+
+                success = (f"{target_name}'s password has been changed successfully."
+                           if acting_for_other
+                           else "Your password has been changed successfully.")
+
+        return render_template(
+            "changePassword.html",
+            error=error,
+            success=success,
+            acting_for_other=acting_for_other,
+            target_name=target_name,
+            target_user_id=target_id
+        )
+
+    finally:
         cursor.close()
         conn.close()
-        return "User not found", 404
 
-    if request.method == "POST":
-        current_password = request.form.get("current_password", "")
-        new_password = request.form.get("new_password", "")
-        confirm_password = request.form.get("confirm_password", "")
 
-        # check that all fields are entered
-        if not current_password or not new_password or not confirm_password:
-            error = "Please fill in all password fields."
-
-        # verify current password against the stored hash    
-        elif not (
-            check_password_hash(user["PASSWORD"], current_password)
-            or user["PASSWORD"] == current_password
-        ):
-            error = "Current password is incorrect"
-
-        # confirm the new password is a match
-        elif new_password != confirm_password:
-            error = "The new passwords do not match."
-
-        # make sure the new password is different
-        elif current_password == new_password:
-            error = "Your new password must be different from your current password."
-
-        else:
-
-            #save old password hash before replacing
-            old_password_hash = user["PASSWORD"]
-
-            # generate new password hash
-            new_password_hash = generate_password_hash(new_password)
-
-            # update user table
-            cursor.execute(
-                "UPDATE USER SET PASSWORD = %s WHERE USER_ID = %s",
-                (new_password_hash, user_id)
-            )
-
-            # record password change
-            cursor.execute(
-                """
-                INSERT INTO PASSWORDCHANGES (
-                    USER_ID,
-                    PASSWORDCHANGE_REASON,
-                    OLD_PASSWORD,
-                    NEW_PASSWORD
-                )
-                VALUES (%s, %s, %s, %s)
-                """,
-                (
-                    user_id, 
-                    "User requested password change", 
-                    old_password_hash, 
-                    new_password_hash
-                )
-            )
-
-            # create profile update notification
-            create_notification(
-                cursor,
-                user_id,
-                "PROFILE_UPDATED",
-                "Profile Updated",
-                "Your password has been updated."
-            )
-
-            conn.commit()
-            success = "Your password has been changed successfully."
-
-    cursor.close()
-    conn.close()
-    return render_template("changePassword.html", error=error, success=success)
-    
 @app.route("/sponDash")
 def sponDash():
 
