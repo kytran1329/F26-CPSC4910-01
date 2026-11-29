@@ -3850,6 +3850,23 @@ def stopViewingAsSponsor():
     if session.get("role") == "Admin":
         return redirect(url_for("adminDash"))
 
+def get_acting_user_id(cursor):
+    """USER_ID of the account this session is acting as (the controlled account, or your own)."""
+    actor_id = session["user_id"]
+
+    target_id = get_password_target_id(cursor, actor_id)   # controlled account, or yourself
+
+    if target_id is None or not can_manage_user(cursor, actor_id, target_id):
+        return actor_id
+    return target_id
+
+
+def get_acting_account(cursor):
+    """(user_id, role) of the account this session is acting as."""
+    user_id = get_acting_user_id(cursor)
+    cursor.execute("SELECT ROLE FROM `USER` WHERE USER_ID = %s", (user_id,))
+    row = cursor.fetchone()
+    return user_id, (row["ROLE"] if row else session.get("role"))
 
 @app.route("/notifications")
 def notifications():
@@ -3863,8 +3880,9 @@ def notifications():
         database=DB_NAME
     )
     cursor = conn.cursor(dictionary=True)
-    
+
     try:
+        owner_id = get_acting_user_id(cursor)
         cursor.execute("""
             SELECT
                 NOTIFICATION_ID,
@@ -3876,7 +3894,7 @@ def notifications():
             FROM NOTIFICATIONS
             WHERE USER_ID = %s
             ORDER BY CREATED_DTS DESC, NOTIFICATION_ID DESC
-        """, (session["user_id"],))
+        """, (owner_id,))
 
         user_notifications = cursor.fetchall()
 
@@ -3900,15 +3918,17 @@ def mark_notifications_read(notification_id):
         password=DB_PASSWORD,
         database=DB_NAME
     )
-    cursor = conn.cursor()
-    
+    cursor = conn.cursor(dictionary=True)      # was conn.cursor()
+
     try:
+        owner_id = get_acting_user_id(cursor)
+
         cursor.execute("""
             UPDATE NOTIFICATIONS
             SET IS_READ = 1
             WHERE NOTIFICATION_ID = %s
                 AND USER_ID = %s
-        """, (notification_id, session["user_id"]))
+        """, (notification_id, owner_id))
 
         conn.commit()
 
@@ -3927,21 +3947,6 @@ def notification_settings():
     if "user_id" not in session:
         return redirect(url_for("auth.login"))
 
-    user_id = session["user_id"]
-    role = session.get("role")
-
-    # only get notification types that apply to the user's role
-    allowed_types = ROLE_NOTIFICATION_TYPES.get(role)
-    if allowed_types is None:
-        return "Unauthorized", 403
-
-    # filter the full notification dictionary by the user's role
-    user_notification_types = {
-        notification_type: label
-        for notification_type, label in NOTIFICATION_TYPES.items()
-        if notification_type in allowed_types
-    }
-
     conn = mysql.connector.connect(
         host=DB_HOST,
         user=DB_USER,
@@ -3949,8 +3954,22 @@ def notification_settings():
         database=DB_NAME
     )
     cursor = conn.cursor(dictionary=True)
-    
+
     try:
+        # Whose settings? (the controlled driver/sponsor, or yourself)
+        user_id, role = get_acting_account(cursor)
+
+        # only get notification types that apply to that account's role
+        allowed_types = ROLE_NOTIFICATION_TYPES.get(role)
+        if allowed_types is None:
+            return "Unauthorized", 403
+
+        user_notification_types = {
+            notification_type: label
+            for notification_type, label in NOTIFICATION_TYPES.items()
+            if notification_type in allowed_types
+        }
+
         if request.method == "POST":
             for notification_type in user_notification_types:
 
@@ -3976,7 +3995,7 @@ def notification_settings():
             flash("Notification settings saved successfully.", "success")
 
             return redirect(url_for("notification_settings"))
-        
+
         cursor.execute("""
             SELECT NOTIFICATION_TYPE, IS_ENABLED
             FROM NOTIFICATIONSETTINGS
@@ -3991,7 +4010,7 @@ def notification_settings():
         # without saved preferences all notifs enabled
         settings = {
             notification_type: (
-                True if notification_type in MANDATORY_NOTIFICATION_TYPES 
+                True if notification_type in MANDATORY_NOTIFICATION_TYPES
                 else saved_settings.get(notification_type, True)
             )
             for notification_type in user_notification_types
@@ -4001,7 +4020,7 @@ def notification_settings():
             "notification_settings.html",
             notification_types=user_notification_types,
             settings=settings,
-            mandatory_types=MANDATORY_NOTIFICATION_TYPES
+            mandatory_notification_types=MANDATORY_NOTIFICATION_TYPES
         )
 
     except mysql.connector.Error:
