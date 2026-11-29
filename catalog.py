@@ -1131,6 +1131,12 @@ def cart_checkout():
     return redirect(cart_url)
 
 @cat.app_context_processor
-def inject_profile_user_id():
-    # The driver's user id while a sponsor/admin is in control, otherwise your own
-    return {"profile_user_id": acting_driver_user_id()}
+def inject_profile_ids():
+    ctx = {"profile_user_id": acting_driver_user_id()}   # driver's id while in control, else your own
+
+    # Admin who took control of a sponsor: the sponsor's profile
+    if session.get("role") == "Admin" and session.get("view_as_sponsor_id") is not None:
+        _, _, sponsor_user_id = get_acting_sponsor()
+        ctx["sponsor_profile_user_id"] = sponsor_user_id
+
+    return ctx

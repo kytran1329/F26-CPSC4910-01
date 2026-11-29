@@ -9,9 +9,24 @@
 
     <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
     <link rel="stylesheet" href="{{ url_for('static', filename='driverDash.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='notifications.css') }}">
 </head>
 
 <body>
+
+    {% set role = session.get("role") %}
+
+    {% if role in ("Sponsor", "Admin") and session.get("view_as_driver_id") is not none %}
+        {% set nav = "driver" %}
+    {% elif role == "Sponsor" %}
+        {% set nav = "sponsor" %}
+    {% elif role == "Admin" and session.get("view_as_sponsor_id") is not none %}
+        {% set nav = "sponsor" %}
+    {% elif role == "Admin" %}
+        {% set nav = "admin" %}
+    {% else %}
+        {% set nav = "driver" %}
+    {% endif %}
 
     <!-- Header -->
     <header>
@@ -26,19 +41,66 @@
                 Good Driving. Better Rewards.
             </div>
 
-             {% if session.get("view_as_driver_id") is not none %}
+            <!-- Return button while taking control of someone -->
+            {% if nav == "driver" and role in ("Sponsor", "Admin") and session.get("view_as_driver_id") is not none %}
                 <form action="{{ url_for('stopViewingAsDriver') }}" method="POST"
                     style="display: inline;">
                     <button type="submit" class="return-dashboard-button">
                         Return to
-                        {% if session.get("role") == "Admin" %}
+                        {% if role == "Admin" %}
                             Admin Dashboard
                         {% else %}
                             Sponsor Dashboard
                         {% endif %}
                     </button>
                 </form>
+            {% elif nav == "sponsor" and role == "Admin" and session.get("view_as_sponsor_id") is not none %}
+                <form action="{{ url_for('stopViewingAsSponsor') }}" method="POST"
+                    style="display: inline;">
+                    <button type="submit" class="return-dashboard-button">
+                        Return to Admin Dashboard
+                    </button>
+                </form>
             {% endif %}
+
+            <div class="header-links">
+
+                {% if nav == "driver" %}
+
+                    <a href="{{ url_for('driverDash') }}" class="nav-link">Dashboard</a>
+                    <a href="{{ url_for('driverApplications') }}" class="nav-link">Applications</a>
+                    <a href="{{ url_for('cat.catalog') }}" class="nav-link">Catalog</a>
+                    <a href="{{ url_for('userProfile', user_id=profile_user_id | default(session['user_id'])) }}" class="nav-link">Profile</a>
+
+                {% elif nav == "sponsor" %}
+
+                    <a href="{{ url_for('sponDash') }}" class="nav-link">Dashboard</a>
+                    <a href="{{ url_for('cat.sponsor_catalog_items') }}" class="nav-link">Catalog Items</a>
+                    <a href="{{ url_for('applications') }}" class="nav-link">Applications</a>
+                    <a href="{{ url_for('driverView') }}" class="nav-link">Drivers</a>
+                    <a href="{{ url_for('assignPoints') }}" class="nav-link">Assign Points</a>
+                    <a href="{{ url_for('sponsorAudit') }}" class="nav-link">Audit Logs</a>
+                    <a href="{{ url_for('userProfile', user_id=sponsor_profile_user_id | default(session['user_id'], true)) }}" class="nav-link">Profile</a>
+
+                {% else %}
+
+                <a href="{{ url_for('adminSponsors') }}" class="nav-link">Sponsors</a>
+                <a href="{{ url_for('adminDrivers') }}" class="nav-link">Drivers</a>
+                <a href="{{ url_for('adminReports') }}" class="nav-link">Reports</a>
+                <a href="{{ url_for('adminAudit') }}" class="nav-link">Audit Logs</a>
+                    <a href="{{ url_for('userProfile', user_id=session['user_id']) }}" class="nav-link">Profile</a>
+
+                {% endif %}
+
+                <a href="{{ url_for('notifications') }}" class="notification-button">
+                    🔔 Notifications
+                    <span class="notification-badge">
+                        {{ unread_notification_count | default(0) }}
+                    </span>
+                </a>
+
+                <a href="{{ url_for('auth.logout') }}" class="logout-button">Logout</a>
+            </div>
 
         </div>
 
