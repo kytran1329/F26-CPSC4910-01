@@ -426,6 +426,73 @@
 
             </div>
 
+            {% if session.get("role") == "Sponsor" %}
+            <div class="history-section bulk-upload-section">
+                <div class="bulk-upload-header">
+                    <h2>Create Sponsor User</h2>
+                    <p>
+                        Add another sponsor user to your company.
+                    </p>
+                </div>
+
+                {% with messages = get_flashed_messages(with_categories=true) %}
+                    {% for category, message in messages %}
+                        <div class="notice {{ category }}" role="status">
+                            {{ message }}
+                        </div>
+                    {% endfor %}
+                {% endwith %}
+
+                <form action="{{ url_for('createSponsorUser') }}"
+                    method="POST"
+                    class="bulk-upload-form sponsor-create-form">
+                    <div class="sponsor-create-fields">
+                        <div>
+                            <label for="sponsor-first-name">First Name</label>
+                            <input type="text"
+                                id="sponsor-first-name"
+                                name="first_name"
+                                maxlength="50"
+                                required>
+                        </div>
+
+                        <div>
+                            <label for="sponsor-last-name">Last Name</label>
+                            <input type="text"
+                                id="sponsor-last-name"
+                                name="last_name"
+                                maxlength="50"
+                                required>
+                        </div>
+
+                        <div>
+                            <label for="sponsor-email">Email</label>
+                            <input type="email"
+                                id="sponsor-email"
+                                name="email"
+                                maxlength="50"
+                                required>
+                        </div>
+
+                        <div>
+                            <label for="sponsor-password">Password</label>
+                            <input type="password"
+                                id="sponsor-password"
+                                name="password"
+                                minlength="8"
+                                pattern="(?=.*[0-9])(?=.*[^a-zA-Z0-9]).{8,}"
+                                title="Password must be at least 8 characters long and contain a number and a special character."
+                                required>
+                        </div>
+                    </div>
+
+                    <button type="submit" class="bulk-upload-button">
+                        Create Sponsor User
+                    </button>
+                </form>
+            </div>
+            {% endif %}
+
 
             <!-- Home -->
             <a href="/home" class="back-link">

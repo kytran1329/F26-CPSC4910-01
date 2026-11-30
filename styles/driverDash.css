@@ -541,6 +541,28 @@ footer {
     background: #194832;
 }
 
+.sponsor-create-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 16px;
+}
+
+.sponsor-create-fields label {
+    display: block;
+    margin-bottom: 6px;
+    font-weight: bold;
+    color: #1f2937;
+}
+
+.sponsor-create-fields input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 10px 12px;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+    font: inherit;
+}
+
 @media (max-width: 600px) {
     .bulk-upload-button {
         width: 100%;

@@ -77,6 +77,28 @@ def test_sponsor_dashboard_display(sponsor_dashboard):
     assert "Driver Point History" in dashboard.page_source
 
 
+def test_create_sponsor_user_form(sponsor_dashboard):
+    form = sponsor_dashboard.find_element(
+        By.CSS_SELECTOR, "form[action='/sponDash/create-sponsor']"
+    )
+
+    for field_id in (
+        "sponsor-first-name",
+        "sponsor-last-name",
+        "sponsor-email",
+        "sponsor-password",
+    ):
+        assert form.find_element(By.ID, field_id).get_attribute("required")
+
+    assert form.find_element(By.ID, "sponsor-email").get_attribute("type") == "email"
+    assert form.find_element(By.ID, "sponsor-password").get_attribute(
+        "minlength"
+    ) == "8"
+    assert form.find_element(
+        By.XPATH, ".//button[normalize-space()='Create Sponsor User']"
+    ).is_displayed()
+
+
 @pytest.mark.parametrize(
     ("link_text", "url_fragment", "page_heading"),
     (

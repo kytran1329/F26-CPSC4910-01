@@ -1930,6 +1930,108 @@ def sponDash():
         points_this_month=points_this_month
     )
 
+
+@app.route("/sponDash/create-sponsor", methods=["POST"])
+def createSponsorUser():
+    if "user_id" not in session:
+        return redirect(url_for("login"))
+
+    if session.get("role") != "Sponsor":
+        return "Unauthorized", 403
+
+    first_name = request.form.get("first_name", "").strip()
+    last_name = request.form.get("last_name", "").strip()
+    email = request.form.get("email", "").strip().lower()
+    password = request.form.get("password", "")
+
+    if not first_name or not last_name or not email or not password:
+        flash("Complete all fields to create a sponsor user.", "error")
+        return redirect(url_for("sponDash"))
+
+    if len(first_name) > 50 or len(last_name) > 50 or len(email) > 50:
+        flash(
+            "Names and email must be 50 characters or fewer.",
+            "error"
+        )
+        return redirect(url_for("sponDash"))
+
+    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+        flash("Enter a valid email address.", "error")
+        return redirect(url_for("sponDash"))
+
+    if not re.fullmatch(r"(?=.*\d)(?=.*[^A-Za-z0-9]).{8,}", password):
+        flash(
+            "Password must be at least 8 characters long and contain a number "
+            "and a special character.",
+            "error"
+        )
+        return redirect(url_for("sponDash"))
+
+    conn = mysql.connector.connect(
+        host=DB_HOST,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        database=DB_NAME
+    )
+    cursor = conn.cursor(dictionary=True)
+
+    try:
+        cursor.execute("""
+            SELECT SPONSORCOMP_ID
+            FROM SPONSOR
+            WHERE USER_ID = %s
+        """, (session["user_id"],))
+        sponsor = cursor.fetchone()
+
+        if sponsor is None:
+            return "Sponsor account not found", 403
+
+        cursor.execute(
+            "SELECT USER_ID FROM `USER` WHERE EMAIL = %s",
+            (email,)
+        )
+        if cursor.fetchone():
+            flash("An account with this email already exists.", "error")
+            return redirect(url_for("sponDash"))
+
+        cursor.execute("""
+            INSERT INTO `USER` (
+                USER_FNAME,
+                USER_LNAME,
+                EMAIL,
+                PASSWORD,
+                ROLE
+            )
+            VALUES (%s, %s, %s, %s, 'Sponsor')
+        """, (
+            first_name,
+            last_name,
+            email,
+            generate_password_hash(password)
+        ))
+        new_user_id = cursor.lastrowid
+
+        cursor.execute("""
+            INSERT INTO SPONSOR (USER_ID, SPONSORCOMP_ID)
+            VALUES (%s, %s)
+        """, (new_user_id, sponsor["SPONSORCOMP_ID"]))
+
+        conn.commit()
+        flash(
+            f"Sponsor user {first_name} {last_name} was created successfully.",
+            "success"
+        )
+    except mysql.connector.Error:
+        conn.rollback()
+        current_app.logger.exception("Unable to create sponsor user")
+        flash("Unable to create the sponsor user. Please try again.", "error")
+    finally:
+        cursor.close()
+        conn.close()
+
+    return redirect(url_for("sponDash"))
+
+
 @app.route("/sponDash/drivers")
 def driverView():
     if "user_id" not in session:
