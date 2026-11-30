@@ -19,10 +19,24 @@
             <div class="tagline">
                 Good Driving. Better Rewards.
             </div>
+            {% if session.get("view_as_driver_id") is not none %}
+                <form action="{{ url_for('stopViewingAsDriver') }}" method="POST"
+                    style="display: inline;">
+                    <button type="submit" class="return-dashboard-button">
+                        Return to
+                        {% if session.get("role") == "Admin" %}
+                            Admin Dashboard
+                        {% else %}
+                            Sponsor Dashboard
+                        {% endif %}
+                    </button>
+                </form>
+            {% endif %}
             <div class="header-links">
+                <a href="{{ url_for('driverDash') }}" class="nav-link">Dashboard</a>
                 <a href="{{ url_for('driverApplications') }}" class="nav-link">Applications</a>
                 <a href="{{ url_for('cat.catalog') }}" class="nav-link">Catalog</a>
-                <a href="{{ url_for('userProfile', user_id=session['user_id']) }}" class="nav-link">Profile</a>
+                <a href="{{ url_for('userProfile', user_id=profile_user_id) }}" class="nav-link">Profile</a>
                 <a href="{{ url_for('notifications') }}" class="notification-button">
                     🔔 Notifications
                     <span class="notification-badge">
@@ -151,7 +165,7 @@
                             </div>
                         {% endif %}
                         <form method="POST" action="{{ url_for('cat.cart_checkout') }}"
-                            onsubmit="if (!confirm('Spend {{ '%g'|format(total) }} points on these items?')) return false;
+                                onsubmit="if (!confirm('Are you sure you want to make this purchase?\n\nThis will spend {{ '%g'|format(total) }} points.')) return false;
                                       this.querySelector('button').disabled = true;">
                             <input type="hidden" name="comp_id" value="{{ comp_id }}">
                             <input type="hidden" name="expected_total" value="{{ total }}">

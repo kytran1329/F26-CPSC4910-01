@@ -8,7 +8,7 @@ from flask import (
     flash,
     current_app)
 import mysql.connector 
-import os
+import os, re
 from dotenv import load_dotenv
 from werkzeug.security import generate_password_hash, check_password_hash
 from datetime import date
@@ -17,7 +17,7 @@ from decimal import Decimal, InvalidOperation
 from export import export, parseOrderReportFilters, getOrderReportRows
 from catalog import cat
 from auth import auth
-from notifications import create_notification, NOTIFICATION_TYPES, ROLE_NOTIFICATION_TYPES
+from notifications import create_notification, NOTIFICATION_TYPES, MANDATORY_NOTIFICATION_TYPES, ROLE_NOTIFICATION_TYPES
 from bulk_upload import validate_bulk_upload
 
 load_dotenv()
@@ -251,7 +251,29 @@ def driverDash():
             return driverApplications()
         
         #point history
-        cursor.execute("""
+        # point history filters
+        history_filter = request.args.get("history_filter", "all_time")
+        history_type = request.args.get("history_type", "all")
+        history_sponsor = request.args.get("history_sponsor", "all")
+
+        # only allow valid filter options
+        if history_filter not in ("all_time", "current_month", "past_month"):
+            history_filter = "all_time"
+
+        if history_type not in ("all", "added", "deducted"):
+            history_type = "all"
+
+        # only allow sponsors this driver is allowed to access
+        allowed_sponsor_ids = {
+            str(company["SPONSORCOMP_ID"])
+            for company in driver_balances
+        }
+
+        if history_sponsor not in "all" and history_sponsor not in allowed_sponsor_ids:
+            return "Unauthorized Sponsor company", 403
+
+        # build point history query
+        history_query = """
             select
                 pc.POINTCHANGE_ID,
                 pc.POINTCHANGE_AMOUNT,
@@ -264,10 +286,69 @@ def driverDash():
             left join SPONSORCOMP as sc
                 on b.SPONSORCOMP_ID = sc.SPONSORCOMP_ID
             where pc.DRIVER_ID =  %s
-                and b.SPONSORCOMP_ID = %s
-            order by pc.DTS desc;
-                """, (drive_info["DRIVER_ID"], selected_company_id))
+        """
 
+        history_params = [drive_info["DRIVER_ID"]]
+
+        # sponsors can only see history from their own company
+        if session.get("role") == "Sponsor":
+            history_query += """
+                AND EXISTS (
+                    SELECT 1
+                    FROM SPONSOR AS s
+                    WHERE s.SPONSORCOMP_ID = b.SPONSORCOMP_ID
+                    AND s.USER_ID = %s
+                )
+            """
+            history_params.append(session["user_id"])
+
+        # date filter
+        today = date.today()
+        current_month_start = today.replace(day=1)
+
+        if history_filter == "current_month":
+            if current_month_start.month == 12:
+                next_month_start = date(current_month_start.year + 1, 1, 1)
+            else:
+                next_month_start = date(
+                    current_month_start.year, 
+                    current_month_start.month + 1,
+                    1
+                )
+            
+            history_query += " AND pc.DTS >= %s AND pc.DTS < %s"
+            history_params.extend([current_month_start, next_month_start])
+
+        elif history_filter == "past_month":
+            previous_month_end = current_month_start
+            previous_month_start = (
+                date(current_month_start.year - 1, 12, 1)
+                if current_month_start.month == 1
+                else date(
+                    current_month_start.year, 
+                    current_month_start.month - 1, 
+                    1
+                )
+            )
+
+            history_query += " AND pc.DTS >= %s AND pc.DTS < %s"
+            history_params.extend([previous_month_start, previous_month_end])
+
+        # added or deducted filter
+        if history_type == "added":
+            history_query += " AND pc.POINTCHANGE_AMOUNT > 0"
+        
+        elif history_type == "deducted":
+            history_query += " AND pc.POINTCHANGE_AMOUNT < 0"
+
+        # sponsor company filter
+        if history_sponsor != "all":
+            history_query += " AND b.SPONSORCOMP_ID = %s"
+            history_params.append(int(history_sponsor))
+
+        history_query += " order by pc.DTS desc, pc.POINTCHANGE_ID desc"
+
+        cursor.execute(history_query, tuple(history_params))
         history = cursor.fetchall()
 
         #order and status
@@ -319,7 +400,10 @@ def driverDash():
                             driver_balances = driver_balances,
                             selected_company=selected_company,
                             selected_company_id=selected_company_id,
-                            total_balance= total_balance)
+                            total_balance= total_balance,
+                            history_filter=history_filter,
+                            history_type=history_type,
+                            history_sponsor=history_sponsor)
     finally: 
         cursor.close()
         conn.close()
@@ -328,14 +412,17 @@ def driverDash():
 @app.route("/cancelOrder/<int:order_id>", methods=["POST"])
 def cancelOrder(order_id):
 
-    # Only logged-in Drivers can cancel their own orders.
     if "user_id" not in session:
         return redirect(url_for("auth.login"))
 
-    if session.get("role") != "Driver":
+    # Drivers cancel their own orders. Sponsors and admins can cancel orders
+    # for the driver they have taken control of.
+    role = session.get("role")
+    if role not in ("Driver", "Sponsor", "Admin"):
         return "Unauthorized", 403
 
-    user_id = session["user_id"]
+    actor_id = session["user_id"]                  # whoever is actually clicking
+    acting_for_driver = role in ("Sponsor", "Admin")
 
     conn = mysql.connector.connect(
         host=DB_HOST,
@@ -357,6 +444,7 @@ def cancelOrder(order_id):
                 o.POINT_TOTAL,
                 o.ORDER_STATUS,
                 o.ORDER_DTS,
+                d.USER_ID AS DRIVER_USER_ID,
                 (NOW() < DATE_ADD(
                     o.ORDER_DTS, INTERVAL 5 MINUTE
                 )) AS CAN_CANCEL
@@ -364,14 +452,33 @@ def cancelOrder(order_id):
             JOIN DRIVER AS d
                 ON d.DRIVER_ID = o.DRIVER_ID
             WHERE o.ORDER_ID = %s
-              AND o.USER_ID = %s
-              AND d.USER_ID = %s
             FOR UPDATE
-        """, (order_id, user_id, user_id))
+        """, (order_id,))
 
         order = cursor.fetchone()
 
-        if order is None:
+        # Is this person allowed to cancel this order?
+        allowed = False
+        if order is not None:
+            if role == "Driver":
+                allowed = order["DRIVER_USER_ID"] == actor_id
+
+            # Sponsors/admins: only the driver they are controlling
+            elif str(order["DRIVER_ID"]) == str(session.get("view_as_driver_id")):
+                if role == "Admin":
+                    allowed = True
+                else:
+                    # Sponsors: only orders from their own company
+                    cursor.execute("""
+                        SELECT 1
+                        FROM SPONSOR
+                        WHERE USER_ID = %s
+                          AND SPONSORCOMP_ID = %s
+                        LIMIT 1
+                    """, (actor_id, order["SPONSORCOMP_ID"]))
+                    allowed = cursor.fetchone() is not None
+
+        if not allowed:
             conn.rollback()
             flash("Order not found.", "error")
             return redirect(url_for("driverDash"))
@@ -385,6 +492,8 @@ def cancelOrder(order_id):
             conn.rollback()
             flash("The 5-minute cancellation window has expired.", "error")
             return redirect(url_for("driverDash"))
+
+        driver_user_id = order["DRIVER_USER_ID"]
 
         # Find the original sponsor balance, including
         # balances that are no longer active.
@@ -434,7 +543,11 @@ def cancelOrder(order_id):
         if cursor.rowcount != 1:
             raise ValueError("The points could not be refunded.")
 
-        # Record the refund in point history.
+        # Record the refund in point history (and who did it).
+        refund_reason = f"Refund for cancelled order #{order_id}"
+        if acting_for_driver:
+            refund_reason += f" (cancelled by {role.lower()})"
+
         cursor.execute("""
             INSERT INTO POINTCHANGES (
                 BALANCE_ID,
@@ -448,17 +561,27 @@ def cancelOrder(order_id):
             balance["BALANCE_ID"],
             order["DRIVER_ID"],
             order["POINT_TOTAL"],
-            f"Refund for cancelled order #{order_id}",
-            user_id
+            refund_reason,
+            actor_id
         ))
 
-        # notify the driver who submitted the cancellation
+        # notify the driver
+        if acting_for_driver:
+            driver_message = (
+                f"Your order #{order_id} was cancelled by a {role.lower()} "
+                f"and {order['POINT_TOTAL']} points were refunded."
+            )
+            other_message = f"A {role.lower()} canceled order #{order_id} on a driver's behalf."
+        else:
+            driver_message = f"Your order #{order_id} was successfully canceled."
+            other_message = f"A driver canceled order #{order_id}."
+
         create_notification(
             cursor,
-            user_id,
+            driver_user_id,
             "DRIVER_ORDER_CANCELED",
             "Order canceled",
-            f"Your order #{order_id} was successfully canceled."
+            driver_message
         )
 
         # notify the sponsor associated with this company
@@ -475,8 +598,8 @@ def cancelOrder(order_id):
                 cursor,
                 sponsor["USER_ID"],
                 "SPONSOR_ORDER_CANCELED",
-                "Driver canceled order",
-                f"A driver canceled order #{order_id}."
+                "Order canceled",
+                other_message
             )
 
         # notify all admins
@@ -493,8 +616,8 @@ def cancelOrder(order_id):
                 cursor,
                 admin["USER_ID"],
                 "ADMIN_ORDER_CANCELED",
-                "Driver canceled order",
-                f"A driver canceled order #{order_id}."
+                "Order canceled",
+                other_message
             )
 
         # Save the cancellation and refund together.
@@ -521,6 +644,7 @@ def cancelOrder(order_id):
         conn.close()
 
     return redirect(url_for("driverDash"))
+
 
 @app.route("/sponDash/applications")
 def applications():
@@ -1379,14 +1503,37 @@ def updateLastName(user_id):
         success="Last name updated successfully!"
     ))
 
+
+def get_password_target_id(cursor, actor_id):
+    """Whose password the change-password page edits: the account being controlled, otherwise your own."""
+    role = session.get("role")
+
+    if role in ("Sponsor", "Admin") and session.get("view_as_driver_id") is not None:
+        cursor.execute(
+            "SELECT USER_ID FROM DRIVER WHERE DRIVER_ID = %s",
+            (session["view_as_driver_id"],)
+        )
+        row = cursor.fetchone()
+        return row["USER_ID"] if row else None
+
+    if role == "Admin" and session.get("view_as_sponsor_id") is not None:
+        cursor.execute(
+            "SELECT USER_ID FROM SPONSOR WHERE SPONSOR_ID = %s",
+            (session["view_as_sponsor_id"],)
+        )
+        row = cursor.fetchone()
+        return row["USER_ID"] if row else None
+
+    return actor_id
+
+
 @app.route("/changePassword", methods=["GET", "POST"])
 def changePassword():
-
     # required login
     if "user_id" not in session:
-            return redirect(url_for("login"))
+        return redirect(url_for("login"))
 
-    user_id = session["user_id"]
+    actor_id = session["user_id"]           # the person actually logged in
 
     error = None
     success = None
@@ -1397,95 +1544,132 @@ def changePassword():
         password=DB_PASSWORD,
         database=DB_NAME
     )
-
     cursor = conn.cursor(dictionary=True)
 
-    #get current user password hash
-    cursor.execute(
-        "SELECT USER_ID, PASSWORD FROM USER WHERE USER_ID = %s",
-        (user_id,)
-    )
+    try:
+        # Whose password is being changed?
+        target_id = get_password_target_id(cursor, actor_id)
+        if target_id is None:
+            return "User not found", 404
 
-    user = cursor.fetchone()
+        # Reuse your existing permission check (own account, or a sponsor's driver, or an admin)
+        if not can_manage_user(cursor, actor_id, target_id):
+            return "Unauthorized", 403
 
-    if user is None:
+        acting_for_other = target_id != actor_id
+
+        cursor.execute(
+            "SELECT USER_ID, USER_FNAME, USER_LNAME, PASSWORD FROM `USER` WHERE USER_ID = %s",
+            (actor_id,)
+        )
+        actor = cursor.fetchone()
+
+        if acting_for_other:
+            cursor.execute(
+                "SELECT USER_ID, USER_FNAME, USER_LNAME, PASSWORD FROM `USER` WHERE USER_ID = %s",
+                (target_id,)
+            )
+            target = cursor.fetchone()
+        else:
+            target = actor
+
+        if actor is None or target is None:
+            return "User not found", 404
+
+        target_name = f"{target['USER_FNAME']} {target['USER_LNAME']}"
+
+        if request.method == "POST":
+            current_password = request.form.get("current_password", "")
+            new_password = request.form.get("new_password", "")
+            confirm_password = request.form.get("confirm_password", "")
+
+            # check that all fields are entered
+            if not current_password or not new_password or not confirm_password:
+                error = "Please fill in all password fields."
+
+            # The password typed in is always the LOGGED-IN person's own password.
+            # (For your own account that's your current password; when changing
+            # someone else's, it confirms it's really you.)
+            elif not (
+                check_password_hash(actor["PASSWORD"], current_password)
+                or actor["PASSWORD"] == current_password
+            ):
+                error = ("Your password is incorrect."
+                         if acting_for_other else "Current password is incorrect")
+
+            # confirm the new password is a match
+            elif new_password != confirm_password:
+                error = "The new passwords do not match."
+
+            # enforce the password rules on the server too
+            elif not re.fullmatch(r"(?=.*[0-9])(?=.*[^a-zA-Z0-9]).{8,}", new_password):
+                error = ("Password must be at least 8 characters long and "
+                         "contain a number and a special character.")
+
+            # make sure the new password differs from the account's existing one
+            elif (check_password_hash(target["PASSWORD"], new_password)
+                  or target["PASSWORD"] == new_password):
+                error = "The new password must be different from the current password."
+
+            else:
+                old_password_hash = target["PASSWORD"]
+                new_password_hash = generate_password_hash(new_password)
+
+                cursor.execute(
+                    "UPDATE `USER` SET PASSWORD = %s WHERE USER_ID = %s",
+                    (new_password_hash, target_id)
+                )
+
+                if acting_for_other:
+                    who = session.get("role", "user").lower()
+                    reason = f"Password changed by {who} (user #{actor_id})"
+                    message = f"Your password was changed by a {who}."
+                else:
+                    reason = "User requested password change"
+                    message = "Your password has been updated."
+
+                # record password change (for the account that was changed)
+                cursor.execute(
+                    """
+                    INSERT INTO PASSWORDCHANGES (
+                        USER_ID,
+                        PASSWORDCHANGE_REASON,
+                        OLD_PASSWORD,
+                        NEW_PASSWORD
+                    )
+                    VALUES (%s, %s, %s, %s)
+                    """,
+                    (target_id, reason, old_password_hash, new_password_hash)
+                )
+
+                create_notification(
+                    cursor,
+                    target_id,
+                    "PROFILE_UPDATED",
+                    "Profile Updated",
+                    message
+                )
+
+                conn.commit()
+
+                success = (f"{target_name}'s password has been changed successfully."
+                           if acting_for_other
+                           else "Your password has been changed successfully.")
+
+        return render_template(
+            "changePassword.html",
+            error=error,
+            success=success,
+            acting_for_other=acting_for_other,
+            target_name=target_name,
+            target_user_id=target_id
+        )
+
+    finally:
         cursor.close()
         conn.close()
-        return "User not found", 404
 
-    if request.method == "POST":
-        current_password = request.form.get("current_password", "")
-        new_password = request.form.get("new_password", "")
-        confirm_password = request.form.get("confirm_password", "")
 
-        # check that all fields are entered
-        if not current_password or not new_password or not confirm_password:
-            error = "Please fill in all password fields."
-
-        # verify current password against the stored hash    
-        elif not (
-            check_password_hash(user["PASSWORD"], current_password)
-            or user["PASSWORD"] == current_password
-        ):
-            error = "Current password is incorrect"
-
-        # confirm the new password is a match
-        elif new_password != confirm_password:
-            error = "The new passwords do not match."
-
-        # make sure the new password is different
-        elif current_password == new_password:
-            error = "Your new password must be different from your current password."
-
-        else:
-
-            #save old password hash before replacing
-            old_password_hash = user["PASSWORD"]
-
-            # generate new password hash
-            new_password_hash = generate_password_hash(new_password)
-
-            # update user table
-            cursor.execute(
-                "UPDATE USER SET PASSWORD = %s WHERE USER_ID = %s",
-                (new_password_hash, user_id)
-            )
-
-            # record password change
-            cursor.execute(
-                """
-                INSERT INTO PASSWORDCHANGES (
-                    USER_ID,
-                    PASSWORDCHANGE_REASON,
-                    OLD_PASSWORD,
-                    NEW_PASSWORD
-                )
-                VALUES (%s, %s, %s, %s)
-                """,
-                (
-                    user_id, 
-                    "User requested password change", 
-                    old_password_hash, 
-                    new_password_hash
-                )
-            )
-
-            # create profile update notification
-            create_notification(
-                cursor,
-                user_id,
-                "PROFILE_UPDATED",
-                "Profile Updated",
-                "Your password has been updated."
-            )
-
-            conn.commit()
-            success = "Your password has been changed successfully."
-
-    cursor.close()
-    conn.close()
-    return render_template("changePassword.html", error=error, success=success)
-    
 @app.route("/sponDash")
 def sponDash():
 
@@ -1505,31 +1689,41 @@ def sponDash():
 
     # Determine which sponsor dashboard to display.
     if role == "Sponsor":
-        sponsor_user_id = session["user_id"]
+        cursor.execute("""
+            SELECT USER_ID, SPONSOR_ID, SPONSORCOMP_ID
+            FROM SPONSOR
+            WHERE USER_ID = %s
+        """, (session["user_id"],))
 
     elif role == "Admin":
         # Admins must select a sponsor first.
-        sponsor_user_id = session.get("view_as_sponsor_id")
+        sponsor_id = session.get("view_as_sponsor_id")
 
-        if sponsor_user_id is None:
+        if sponsor_id is None:
+            cursor.close()
+            conn.close()
             return redirect(url_for("adminDash"))
-
-    else:
-        return "Unauthorized", 403
-
-    if role == "Admin":
-        # Find the sponsor's company and sponsor record.
         cursor.execute("""
             SELECT USER_ID, SPONSOR_ID, SPONSORCOMP_ID
             FROM SPONSOR
             WHERE SPONSOR_ID = %s
-        """, (sponsor_user_id,))
+        """, (sponsor_id,))
 
-        sponsor = cursor.fetchone()
+    else:
+        cursor.close()
+        conn.close()
+        return "Unauthorized", 403
+    sponsor = cursor.fetchone()
 
-        if sponsor is None:
-            session.pop("view_as_sponsor_id", None)
-            return "Sponsor account not found", 404
+    if sponsor is None:
+        session.pop("view_as_sponsor_id", None)
+        cursor.close()
+        conn.close()
+        return "Sponsor account not found", 404
+    
+    sponsor_user_id = sponsor["USER_ID"]
+    sponsor_id = sponsor["SPONSOR_ID"]
+    sponsor_company_id = sponsor["SPONSORCOMP_ID"]
     
     # Driver information + point summary
     cursor.execute("""
@@ -1599,6 +1793,19 @@ def sponDash():
         # Individual point history
     # Get the selected history filter
     history_filter = request.args.get("history_filter", "all_time")
+    history_driver = request.args.get("history_driver", "all")
+    history_type = request.args.get("history_type", "all")
+
+    # get valid driver IDs for this sponsor's company
+    valid_driver_ids = {str(row["DRIVER_ID"]) for row in user_info}
+
+    # validate selected driver
+    if history_driver != "all" and history_driver not in valid_driver_ids:
+        history_driver = "all"
+
+    # validate selected point change type
+    if history_type not in ("all", "added", "deducted"):
+        history_type = "all"
 
     today = date.today()
     month_start = today.replace(day=1)
@@ -1657,6 +1864,17 @@ def sponDash():
     elif history_filter != "all_time":
         history_filter = "all_time"
 
+    # Apply the selected driver filter
+    if history_driver != "all":
+        history_query += " AND p.DRIVER_ID = %s"
+        params.append(int(history_driver))
+
+    # Apply the selected point change type filter
+    if history_type == "added":
+        history_query += " AND p.POINTCHANGE_AMOUNT > 0"
+    elif history_type == "deducted":
+        history_query += " AND p.POINTCHANGE_AMOUNT < 0"
+
     history_query += " ORDER BY p.DTS DESC, p.POINTCHANGE_ID DESC"
 
     cursor.execute(history_query, tuple(params))
@@ -1706,6 +1924,8 @@ def sponDash():
         user_info=user_info,
         point_history=point_history, 
         history_filter=history_filter,
+        history_driver=history_driver,
+        history_type=history_type,
         pending_applications=pending_applications,
         points_this_month=points_this_month
     )
@@ -2657,7 +2877,7 @@ def assignPoints():
 @app.route("/adminDash")
 def adminDash():
 
-    # dont allows the page to be accessed unless someone is logged in
+    # dont allow the page to be accessed unless someone is logged in
     if "user_id" not in session:
         return redirect(url_for("login"))
 
@@ -2706,6 +2926,111 @@ def adminDash():
     while cursor.nextset():
         pass
 
+    # driver point history for admin to view
+    history_filter = request.args.get("history_filter", "all_time")
+    history_driver = request.args.get("history_driver", "all")
+    history_type = request.args.get("history_type", "all")
+    history_company = request.args.get("history_company", "all")
+
+    # validate selected driver
+    valid_driver_ids = {str(row["DRIVER_ID"]) for row in drivers}
+
+    if history_driver != "all" and history_driver not in valid_driver_ids:
+        history_driver = "all"
+
+    # validate selected company
+    valid_company_ids = {str(row["SPONSORCOMP_ID"]) for row in sponsor_companies}
+
+    if history_company != "all" and history_company not in valid_company_ids:
+        history_company = "all"
+
+    # validate point change type
+    if history_type not in {"all", "added", "deducted"}:
+        history_type = "all"
+
+    # date calculations
+    today = date.today()
+    month_start = today.replace(day=1)
+
+    # previous calendar month's start date
+    if month_start.month == 1:
+        previous_month_start = date(month_start.year - 1, 12, 1)
+    else:
+        previous_month_start = date(
+            month_start.year, month_start.month - 1, 1
+        )
+
+    # base point history query
+    history_query = """
+        SELECT
+            p.POINTCHANGE_ID,
+            p.DRIVER_ID,
+            u.USER_FNAME,
+            u.USER_LNAME,
+            p.POINTCHANGE_AMOUNT,
+            p.POINTCHANGE_REASON,
+            p.DTS
+        FROM POINTCHANGES AS p
+        JOIN DRIVER AS d
+            ON d.DRIVER_ID = p.DRIVER_ID
+        JOIN `USER` AS u
+            ON u.USER_ID = d.USER_ID
+        WHERE 1=1
+    """
+
+    params = []
+
+    # date filter
+    if history_filter == "current_month":
+
+        if month_start.month == 12:
+            next_month_start = date(month_start.year + 1, 1, 1)
+        else:
+            next_month_start = date(
+                month_start.year, month_start.month + 1, 1
+            )
+
+        history_query += " AND p.DTS >= %s AND p.DTS < %s"
+        params.extend([month_start, next_month_start])
+
+    elif history_filter == "past_month":
+
+        history_query += " AND p.DTS >= %s AND p.DTS < %s"
+        params.extend([previous_month_start, month_start])
+
+    elif history_filter != "all_time":
+        history_filter = "all_time"
+
+    # driver filter
+    if history_driver != "all":
+        history_query += " AND p.DRIVER_ID = %s"
+        params.append(int(history_driver))
+
+    # point change type filter
+    if history_type == "added":
+        history_query += " AND p.POINTCHANGE_AMOUNT > 0"
+    elif history_type == "deducted":
+        history_query += " AND p.POINTCHANGE_AMOUNT < 0"
+
+    # sponsor company filter
+    if history_company != "all":
+        history_query += """
+            AND EXISTS (
+                SELECT 1
+                FROM BALANCE AS b
+                WHERE b.DRIVER_ID = p.DRIVER_ID
+                  AND b.SPONSORCOMP_ID = %s
+                  AND b.IS_ACTIVE = 1
+            )
+        """
+        params.append(int(history_company))
+
+    # most recent changes first
+    history_query += " ORDER BY p.DTS DESC, p.POINTCHANGE_ID DESC"
+
+    cursor.execute(history_query, tuple(params))
+    point_history = cursor.fetchall()
+
     cursor.close()
     conn.close()
 
@@ -2713,7 +3038,12 @@ def adminDash():
         "adminDash.html",
         drivers=drivers,
         sponsors=sponsors,
-        sponsor_companies=sponsor_companies
+        sponsor_companies=sponsor_companies,
+        point_history=point_history,
+        history_filter=history_filter,
+        history_driver=history_driver,
+        history_type=history_type,
+        history_company=history_company
     )
 
 @app.route("/adminDash/sponsors")
@@ -2843,127 +3173,173 @@ def adminReports():
             return "Unauthorized", 403
 
         if request.method == "POST":
-            sponsorcomp_id = request.form.get("sponsorcomp_id", "")
+            sponsor_selection = request.form.get("sponsorcomp_id", "")
             start_text = request.form.get("start_date", "")
             end_text = request.form.get("end_date", "")
 
-            # validate submitted form
+            # validate submitted dates
             try:
-                sponsorcomp_id = int(sponsorcomp_id)
                 start_date = date.fromisoformat(start_text)
                 end_date = date.fromisoformat(end_text)
             except (ValueError, TypeError):
-                flash("Please select a sponsor and valid dates.", "error")
+                flash("Please select valid dates.", "error")
                 return redirect(url_for("adminReports") + "#invoice")
             
             if start_date > end_date:
                 flash("The end date must be on or after the start date.", "error")
                 return redirect(url_for("adminReports") + "#invoice")
 
-            cursor.execute(
-                """
-                SELECT SPONSORCOMP_ID
-                FROM SPONSORCOMP
-                WHERE SPONSORCOMP_ID = %s
-                """,
-                (sponsorcomp_id,)
-            )
-
-            if cursor.fetchone() is None:
-                flash("The selected sponsor company was not found.", "error")
-                return redirect(url_for("adminReports") + "#invoice")
-
-            # get itemized purchases for this sponsor and date range
-            # only completed orders count as purchases
-            cursor.execute(
-                """
-                SELECT
-                    o.ORDER_ID,
-                    o.DRIVER_ID,
-                    o.ORDER_DTS,
-                    io.ITEM_NAME,
-                    io.ITEM_AMOUNT,
-                    io.ITEM_PRICE,
-                    (io.ITEM_AMOUNT * io.ITEM_PRICE) AS LINE_TOTAL
-                FROM ORDERS AS o
-                JOIN DRIVER AS d
-                    ON d.DRIVER_ID = o.DRIVER_ID
-                JOIN BALANCE AS b
-                    ON d.DRIVER_ID = b.DRIVER_ID
-                    AND b.SPONSORCOMP_ID = %s
-                    AND b.IS_ACTIVE = 1
-                JOIN ITEMIZEDORDER AS io
-                    ON io.ORDER_ID = o.ORDER_ID
-                WHERE LOWER(o.ORDER_STATUS) = 'done'
-                    AND o.ORDER_DTS >= %s
-                    AND o.ORDER_DTS < DATE_ADD(%s, INTERVAL 1 DAY)
-                ORDER BY o.DRIVER_ID, o.ORDER_ID, io.ITEMIZED_ID
-                """,
-                (sponsorcomp_id, start_date, end_date)
-            )
-
-            purchase_rows = cursor.fetchall()
-
-            if not purchase_rows:
-                flash ("No completed itemized purchases were found for that sponsor and date range. No invoice was created.", "error")
-                return redirect(url_for("adminReports") + "#invoice")
-
-            # calculate invoice total
-            total_fee = sum (
-                (Decimal(str(row["LINE_TOTAL"])) for row in purchase_rows),
-                Decimal("0.00")
-            )
-
-            try:
-                # save the invoice header
+            # determine which sponsors should receive invoices
+            if sponsor_selection == "all":
                 cursor.execute(
                     """
-                    INSERT INTO INVOICE (
-                        SPONSORCOMP_ID,
-                        PERIOD_START,
-                        PERIOD_END,
-                        TOTAL_FEE
-                    )
-                    VALUES (%s, %s, %s, %s)
-                    """,
-                    (sponsorcomp_id, start_date, end_date, total_fee)
+                    SELECT SPONSORCOMP_ID, SPONSORCOMP_NAME
+                    FROM SPONSORCOMP
+                    ORDER BY SPONSORCOMP_NAME
+                    """
                 )
+                selected_sponsors = cursor.fetchall()
+            else:
+                try:
+                    sponsorcomp_id = int(sponsor_selection)
+                except (ValueError, TypeError):
+                    flash("Please select a valid sponsor company.", "error")
+                    return redirect(url_for("adminReports") + "#invoice")
+                
+                cursor.execute(
+                    """
+                    SELECT SPONSORCOMP_ID, SPONSORCOMP_NAME
+                    FROM SPONSORCOMP
+                    WHERE SPONSORCOMP_ID = %s
+                    """,
+                    (sponsorcomp_id,)
+                )
+                selected_sponsors = cursor.fetchall()
 
-                invoice_id = cursor.lastrowid
+                if not selected_sponsors:
+                    flash("The selected sponsor company was not found.", "error")
+                    return redirect(url_for("adminReports") + "#invoice")
+            if not selected_sponsors:
+                flash("No sponsor companies were found.", "error")
+                return redirect(url_for("adminReports") + "#invoice")
+            
+            # keep track of generated and skipped invoices
+            generated_invoices = []
+            skipped_sponsors = []
 
-                # save each item as an invoice detail
-                for row in purchase_rows:
+            try:
+                # generate a separate invoice for each selected sponsor
+                for sponsor in selected_sponsors:
+                    current_sponsor_id = sponsor["SPONSORCOMP_ID"]
+                    current_sponsor_name = sponsor["SPONSORCOMP_NAME"]
+
+                    # get itemized purchases for this sponsor
                     cursor.execute(
                         """
-                        INSERT INTO INVOICEDETAIL (
-                            INVOICE_ID,
-                            ORDER_ID,
-                            DRIVER_ID,
-                            ITEM_NAME,
-                            ITEM_AMOUNT,
-                            ITEM_PRICE,
-                            LINE_TOTAL
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        SELECT
+                            o.ORDER_ID,
+                            o.DRIVER_ID,
+                            o.ORDER_DTS,
+                            io.ITEM_NAME,
+                            io.ITEM_AMOUNT,
+                            io.ITEM_PRICE,
+                            (io.ITEM_AMOUNT * io.ITEM_PRICE) AS LINE_TOTAL
+                        FROM ORDERS AS o
+                        JOIN DRIVER AS d
+                            ON d.DRIVER_ID = o.DRIVER_ID
+                        JOIN BALANCE AS b
+                            ON d.DRIVER_ID = b.DRIVER_ID
+                            AND b.SPONSORCOMP_ID = %s
+                            AND b.IS_ACTIVE = 1
+                        JOIN ITEMIZEDORDER AS io
+                            ON io.ORDER_ID = o.ORDER_ID
+                        WHERE LOWER(o.ORDER_STATUS) = 'done'
+                            AND o.ORDER_DTS >= %s
+                            AND o.ORDER_DTS < DATE_ADD(%s, INTERVAL 1 DAY)
+                        ORDER BY o.DRIVER_ID, o.ORDER_ID, io.ITEMIZED_ID
                         """,
-                        (
-                            invoice_id,
-                            row["ORDER_ID"],
-                            row["DRIVER_ID"],
-                            row["ITEM_NAME"],
-                            row["ITEM_AMOUNT"],
-                            row["ITEM_PRICE"],
-                            row["LINE_TOTAL"]
-                        )
+                        (current_sponsor_id, start_date, end_date)
                     )
-                
-                conn.commit()
+
+                    purchase_rows = cursor.fetchall()
+
+                    # skip sponsors without completed purchases
+                    if not purchase_rows:
+                        skipped_sponsors.append(current_sponsor_name)
+                        continue
+
+                    # calculate this sponsor's invoice total
+                    total_fee = sum (
+                        (Decimal(str(row["LINE_TOTAL"])) for row in purchase_rows),
+                        Decimal("0.00")
+                    )
+
+                    # save the invoice header
+                    cursor.execute(
+                        """
+                        INSERT INTO INVOICE (
+                            SPONSORCOMP_ID,
+                            PERIOD_START,
+                            PERIOD_END,
+                            TOTAL_FEE
+                        )
+                        VALUES (%s, %s, %s, %s)
+                        """,
+                        (current_sponsor_id, start_date, end_date, total_fee)
+                    )
+
+                    invoice_id = cursor.lastrowid
+
+                    # save each item as an invoice detail
+                    for row in purchase_rows:
+                        cursor.execute(
+                            """
+                            INSERT INTO INVOICEDETAIL (
+                                INVOICE_ID,
+                                ORDER_ID,
+                                DRIVER_ID,
+                                ITEM_NAME,
+                                ITEM_AMOUNT,
+                                ITEM_PRICE,
+                                LINE_TOTAL
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s)
+                            """,
+                            (
+                                invoice_id,
+                                row["ORDER_ID"],
+                                row["DRIVER_ID"],
+                                row["ITEM_NAME"],
+                                row["ITEM_AMOUNT"],
+                                row["ITEM_PRICE"],
+                                row["LINE_TOTAL"]
+                            )
+                        )
+
+                    generated_invoices.append(invoice_id)
+
+                # save all generated invoices together
+                if generated_invoices:
+                    conn.commit()
+                else:
+                    conn.rollback()
             
             except Exception:
                 conn.rollback()
                 raise
+
+            # display the result
+            if not generated_invoices:
+                flash("No completed itemized purchases were found for the selected sponsors and date range. No invoices were created", "error")
+            else:
+                if len(generated_invoices) == 1:
+                    flash(f"Invoice #{generated_invoices[0]} was generated successfully.", "success")
+                else:
+                    flash(f"{len(generated_invoices)} invoices were generated successfully! Invoice numbers: {', '.join(str(i) for i in generated_invoices)}.", "success")
+
+                if skipped_sponsors:
+                    flash(f"No invoices were created for these sponsors because they had no completed purchases: {', '.join(skipped_sponsors)}.", "info")
             
-            flash(f"Invoice #{invoice_id} was generated successfully.", "success")
             return redirect(url_for("adminReports") + "#invoice")
 
         # load sponsor companies for dropdown
@@ -3474,6 +3850,23 @@ def stopViewingAsSponsor():
     if session.get("role") == "Admin":
         return redirect(url_for("adminDash"))
 
+def get_acting_user_id(cursor):
+    """USER_ID of the account this session is acting as (the controlled account, or your own)."""
+    actor_id = session["user_id"]
+
+    target_id = get_password_target_id(cursor, actor_id)   # controlled account, or yourself
+
+    if target_id is None or not can_manage_user(cursor, actor_id, target_id):
+        return actor_id
+    return target_id
+
+
+def get_acting_account(cursor):
+    """(user_id, role) of the account this session is acting as."""
+    user_id = get_acting_user_id(cursor)
+    cursor.execute("SELECT ROLE FROM `USER` WHERE USER_ID = %s", (user_id,))
+    row = cursor.fetchone()
+    return user_id, (row["ROLE"] if row else session.get("role"))
 
 @app.route("/notifications")
 def notifications():
@@ -3487,8 +3880,9 @@ def notifications():
         database=DB_NAME
     )
     cursor = conn.cursor(dictionary=True)
-    
+
     try:
+        owner_id = get_acting_user_id(cursor)
         cursor.execute("""
             SELECT
                 NOTIFICATION_ID,
@@ -3500,7 +3894,7 @@ def notifications():
             FROM NOTIFICATIONS
             WHERE USER_ID = %s
             ORDER BY CREATED_DTS DESC, NOTIFICATION_ID DESC
-        """, (session["user_id"],))
+        """, (owner_id,))
 
         user_notifications = cursor.fetchall()
 
@@ -3524,15 +3918,17 @@ def mark_notifications_read(notification_id):
         password=DB_PASSWORD,
         database=DB_NAME
     )
-    cursor = conn.cursor()
-    
+    cursor = conn.cursor(dictionary=True)      # was conn.cursor()
+
     try:
+        owner_id = get_acting_user_id(cursor)
+
         cursor.execute("""
             UPDATE NOTIFICATIONS
             SET IS_READ = 1
             WHERE NOTIFICATION_ID = %s
                 AND USER_ID = %s
-        """, (notification_id, session["user_id"]))
+        """, (notification_id, owner_id))
 
         conn.commit()
 
@@ -3551,21 +3947,6 @@ def notification_settings():
     if "user_id" not in session:
         return redirect(url_for("auth.login"))
 
-    user_id = session["user_id"]
-    role = session.get("role")
-
-    # only get notification types that apply to the user's role
-    allowed_types = ROLE_NOTIFICATION_TYPES.get(role)
-    if allowed_types is None:
-        return "Unauthorized", 403
-
-    # filter the full notification dictionary by the user's role
-    user_notification_types = {
-        notification_type: label
-        for notification_type, label in NOTIFICATION_TYPES.items()
-        if notification_type in allowed_types
-    }
-
     conn = mysql.connector.connect(
         host=DB_HOST,
         user=DB_USER,
@@ -3573,14 +3954,33 @@ def notification_settings():
         database=DB_NAME
     )
     cursor = conn.cursor(dictionary=True)
-    
+
     try:
+        # Whose settings? (the controlled driver/sponsor, or yourself)
+        user_id, role = get_acting_account(cursor)
+
+        # only get notification types that apply to that account's role
+        allowed_types = ROLE_NOTIFICATION_TYPES.get(role)
+        if allowed_types is None:
+            return "Unauthorized", 403
+
+        user_notification_types = {
+            notification_type: label
+            for notification_type, label in NOTIFICATION_TYPES.items()
+            if notification_type in allowed_types
+        }
+
         if request.method == "POST":
             for notification_type in user_notification_types:
-                is_enabled = (
-                    1 if request.form.get(notification_type) == "1"
-                    else 0
-                )
+
+                # mandatory notifications ALWAYS enabled
+                if notification_type in MANDATORY_NOTIFICATION_TYPES:
+                    is_enabled = 1
+                else:
+                    is_enabled = (
+                        1 if request.form.get(notification_type) == "1"
+                        else 0
+                    )
 
                 cursor.execute("""
                     INSERT INTO NOTIFICATIONSETTINGS
@@ -3595,7 +3995,7 @@ def notification_settings():
             flash("Notification settings saved successfully.", "success")
 
             return redirect(url_for("notification_settings"))
-        
+
         cursor.execute("""
             SELECT NOTIFICATION_TYPE, IS_ENABLED
             FROM NOTIFICATIONSETTINGS
@@ -3609,14 +4009,18 @@ def notification_settings():
 
         # without saved preferences all notifs enabled
         settings = {
-            notification_type: saved_settings.get(notification_type, True)
+            notification_type: (
+                True if notification_type in MANDATORY_NOTIFICATION_TYPES
+                else saved_settings.get(notification_type, True)
+            )
             for notification_type in user_notification_types
         }
 
         return render_template(
             "notification_settings.html",
             notification_types=user_notification_types,
-            settings=settings
+            settings=settings,
+            mandatory_notification_types=MANDATORY_NOTIFICATION_TYPES
         )
 
     except mysql.connector.Error:

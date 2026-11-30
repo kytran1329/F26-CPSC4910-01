@@ -785,3 +785,49 @@ footer {
     outline: 2px solid #2563eb;
     outline-offset: 2px;
 }
+
+.sponsor-table-scroll {
+    max-height: 350px;
+    overflow-y: auto;
+    overflow-x: auto;
+    width: 100%;
+    border-radius: 8px;
+}
+
+/* Table layout */
+.sponsor-table-scroll .history-table {
+    width: 100%;
+    border-collapse: separate;
+    border-spacing: 0;
+}
+
+/* Keep column headers visible while scrolling */
+.sponsor-table-scroll .history-table thead th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background-color: #1f2937;
+    color: white;
+}
+
+/* Scrollbar size */
+.sponsor-table-scroll::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+}
+
+/* Scrollbar track */
+.sponsor-table-scroll::-webkit-scrollbar-track {
+    background-color: #f1f1f1;
+    border-radius: 8px;
+}
+
+/* Scrollbar handle */
+.sponsor-table-scroll::-webkit-scrollbar-thumb {
+    background-color: #9ca3af;
+    border-radius: 8px;
+}
+
+.sponsor-table-scroll::-webkit-scrollbar-thumb:hover {
+    background-color: #64748b;
+}
